@@ -98,7 +98,7 @@ enum class RouteMode(val title: String, val detail: String) {
  * 对应 iOS 版的 `AccelerationSettings`（UserDefaults → SharedPreferences）。
  */
 data class AccelerationSettings(
-    val connections: Int = 16,
+    val connections: Int = 32,
     val mode: RouteMode = RouteMode.SMART,
     val customPrefix: String = "",
     /** 同时进行的下载数（IDM 的下载队列）：超过就排队，前面的完成自动补位 */
@@ -169,7 +169,7 @@ data class AccelerationSettings(
             }.getOrDefault(RouteMode.SMART)
 
             return AccelerationSettings(
-                connections = if (storedConnections > 0) storedConnections else 16,
+                connections = if (storedConnections > 0) storedConnections else 32,
                 mode = mode,
                 customPrefix = store.getString(KEY_CUSTOM_PREFIX, "").orEmpty(),
                 maxConcurrent = store.getInt(KEY_MAX_CONCURRENT, 0).takeIf { it > 0 } ?: 3,

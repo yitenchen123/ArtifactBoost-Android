@@ -409,9 +409,9 @@ class DownloadManager(
         if (candidates.size > 1 && cached != null) {
             val names = candidates.map { it.name }.toSet()
             plan = planFromProbes(cached.filter { it.route.name in names }, candidates)
-        } else if (candidates.size > 1 && item.source.supportsChunkedDownload) {
-            warmProbe(start.url, candidates, stableUrl)
         }
+        // 不再做后台预热探测：引擎每次下载开始时自己并发探测所有通道
+        //（只读响应头，1 字节），不用等结果，也不会和下载任务抢带宽。
 
         return DownloadRequest(
             startUrl = start.url,
@@ -424,6 +424,8 @@ class DownloadManager(
             allowChunking = item.source.supportsChunkedDownload,
             resumeKey = item.id,
             expectedSize = item.size,
+            useStableStart = !item.isPrivate && !stableUrl.isNullOrBlank() &&
+                item.source.supportsChunkedDownload,
         )
     }
 
