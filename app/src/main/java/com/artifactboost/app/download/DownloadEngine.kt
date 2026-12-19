@@ -11,12 +11,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
 import okhttp3.Headers
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -24,6 +27,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.util.Collections
 import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -182,8 +186,13 @@ data class DownloadRequest(
     val allowChunking: Boolean = true,
     /** 断点续传的键（下载项 id） */
     val resumeKey: String? = null,
-    /** 已知的文件体积（列表接口给的）：小文件直接单连接，省掉起步请求的 256KB 重复下载 */
+    /** 已知的文件体积（列表接口给的）：小文件直接单连接，省掉解析请求 */
     val expectedSize: Long? = null,
+    /**
+     * 能否直接用 stableUrl 起步（公开仓库的发行版附件）：
+     * 此时不需要先问 api.github.com 要签名地址，所有通道并发探测，谁先回谁开下。
+     */
+    val useStableStart: Boolean = false,
 )
 
 /** 已覆盖区间的补集：续传时真正要下的那些缺口 */
@@ -424,6 +433,42 @@ class DownloadEngine {
             .retryOnConnectionFailure(true)
             .build()
     }
+    /**
+     * 解析阶段专用的探针客户端：只读响应头（`Range: bytes=0-0`），
+     * 收到头就 close 不读正文。独立于下载客户端，避免互相挤占连接/超时。
+     */
+    private val probeClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .callTimeout(6, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .retryOnConnectionFailure(true)
+            .dispatcher(okhttp3.Dispatcher().apply {
+                maxRequests = 64
+                maxRequestsPerHost = 8
+            })
+            .build()
+    }
+    /**
+     * 解析 API 地址专用：不跟随重定向。
+     * GitHub API 的 302 Location 本身就是签名地址，拿到这一跳就够了，
+     * 不必等 Azure 回包（直连 Azure 在部分网络下要好几秒才给响应头）。
+     */
+    private val resolveClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .callTimeout(6, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(true)
+            .dispatcher(okhttp3.Dispatcher().apply {
+                maxRequests = 16
+                maxRequestsPerHost = 4
+            })
+            .build()
+    }
     private val allClients = ConcurrentLinkedDeque<OkHttpClient>()
 
     /** 在飞的请求：取消时要一起掐掉，否则线程会卡在 socket read 上很久 */
@@ -476,76 +521,66 @@ class DownloadEngine {
                 bytesPerLane = MAX_SLICE_TARGET.toLong(),
             )
 
-            // ---- 起步：一个请求同时完成「解析 / 探体积 / 拿首块」----
-            // 已知是小文件就不起步了：单连接本来就要整个下一遍，
-            // 再先拉 256KB 起步块等于白下一截（小文件占比不低，比如构建日志）。
-            val boot = if (request.allowChunking &&
-                (request.expectedSize ?: Long.MAX_VALUE) >= MIN_CHUNKED_TOTAL
-            ) {
-                fetchBootstrap(request.startUrl, request.authToken, request.startHeaders)
-            } else {
-                null
-            }
-            if (boot != null && boot.status !in 200..299) {
-                // 把常见的 GitHub 错误码翻译成人话，而不是笼统的「服务器响应异常」
-                throw when (boot.status) {
-                    // 410 = 产物已被 GitHub 清理，给用户一句明确的话而不是「响应异常」
-                    410 -> GitHubException.ArtifactExpired
-                    401, 403, 404 -> GitHubException.Http(boot.status, "")
-                    else -> DownloadException.BadResponse
-                }
-            }
-            val finalUrl = boot?.finalUrl ?: request.startUrl
-            val total = boot?.total ?: (request.expectedSize ?: 0L)
-
-            if (boot?.chunked != true || total < MIN_CHUNKED_TOTAL) {
-                // 不支持分段 / 体积太小 / 探测不到体积：单连接（但依然带真实进度）
+            // 源码包这类明确不支持分段的，直接单连接（省掉一次解析探测的往返）
+            if (!request.allowChunking) {
                 request.resumeKey?.let { ResumeStore.discard(it) }
                 val single = downloadSingle(
-                    finalUrl,
+                    request.startUrl,
                     request.authToken,
                     request.startHeaders,
                     outFile,
-                    total,
+                    0L,
                     progress,
                 )
                 val elapsed = maxOf((System.nanoTime() - startedAt) / 1_000_000_000.0, 0.05)
                 return@withContext DownloadResult(single.file, single.bytes / elapsed, 1)
             }
 
+            // ---- 解析阶段：只读响应头（1 字节 Range），绝不读正文 ----
+            // 旧实现在直连链路上拉 256KB 起步块；国内直连 Azure 几十 KB/s 时，
+            // 光这 256KB 就要好几秒 —— 用户看到的就是「获取下载链接巨慢、点了半天不动」。
+            // 现在：发行版直接并发探测 stableUrl；其它先发 1 字节请求拿签名地址，
+            // 再并发探测所有镜像，拿到响应头立刻开始分段下载。
+            val resolved = resolveDownload(request)
+
+            if (!resolved.chunked || resolved.total < MIN_CHUNKED_TOTAL) {
+                // 不支持分段 / 体积太小 / 探测不到体积：单连接（但依然带真实进度）
+                request.resumeKey?.let { ResumeStore.discard(it) }
+                val single = downloadSingle(
+                    resolved.primaryUrl,
+                    request.authToken,
+                    request.startHeaders,
+                    outFile,
+                    resolved.total,
+                    progress,
+                )
+                val elapsed = maxOf((System.nanoTime() - startedAt) / 1_000_000_000.0, 0.05)
+                return@withContext DownloadResult(single.file, single.bytes / elapsed, 1)
+            }
+
+            val total = resolved.total
             // 断点续传：上次没下完的区间接着下，而不是从 0 重来。
             // 没有可用记录时也保留一个空上下文 —— 这样本次进度会周期性落盘，
             // 用户中途被杀进程 / 点暂停后，下次能直接续上。
             var resume: ResumeContext? = null
             request.resumeKey?.let { key ->
-                resume = ResumeStore.prepare(key, total, boot?.etag, boot?.lastModified)
+                resume = ResumeStore.prepare(key, total, resolved.etag, resolved.lastModified)
                     ?: ResumeContext(
                         key = key,
                         partFile = ResumeStore.partFile(key),
-                        etag = boot?.etag,
-                        lastModified = boot?.lastModified,
+                        etag = resolved.etag,
+                        lastModified = resolved.lastModified,
                         covered = emptyList(),
                     )
             }
 
-            // 通道地址：用**重定向后的真实地址**给镜像套前缀。
-            // 这样连构建产物这种必须先拿签名地址的情况，也只需要一次解析（就在起步请求里）。
-            val channelUrls = plan.map { scored ->
-                when (scored.route.scope) {
-                    RouteScope.ANY -> scored.route.apply(finalUrl)
-                    RouteScope.GITHUB_ONLY -> scored.route.apply(request.stableUrl ?: finalUrl)
-                }
-            }
-
             val result = segmentDownload(
-                urls = channelUrls,
-                plan = plan,
+                resolvedChannels = resolved.channels,
                 total = total,
                 outFile = outFile,
                 tempDir = tempDir,
                 lanes = lanes,
                 resume = resume,
-                prefill = boot?.data?.takeIf { it.isNotEmpty() },
                 progress = progress,
             )
             val elapsed = maxOf((System.nanoTime() - startedAt) / 1_000_000_000.0, 0.05)
@@ -559,7 +594,343 @@ class DownloadEngine {
         }
     }
 
-    // MARK: - 起步请求（解析 + 体积 + 首块，一次拿全）
+    // MARK: - 解析阶段（多通道并发探测，只读响应头）
+
+    private data class ClassifiedProbe(val ok: Boolean, val total: Long, val chunked: Boolean)
+
+    private data class HeaderResult(
+        val code: Int,
+        val contentRange: String?,
+        val contentLength: Long?,
+        val etag: String?,
+        val lastModified: String?,
+        val finalUrl: String,
+    )
+
+    private data class ProbeOutcome(
+        val route: DownloadRoute,
+        val url: String,
+        val finalUrl: String?,
+        val total: Long,
+        val chunked: Boolean,
+        val latencyMs: Long,
+        val httpStatus: Int?,
+        val etag: String?,
+        val lastModified: String?,
+        val ok: Boolean,
+    )
+
+    private data class ResolvedChannel(
+        val route: DownloadRoute,
+        val primary: String,
+        val fallback: String,
+        val speed: Double,
+    )
+
+    private data class ResolvedDownload(
+        val channels: List<ResolvedChannel>,
+        val primaryUrl: String,
+        val total: Long,
+        val chunked: Boolean,
+        val etag: String?,
+        val lastModified: String?,
+    )
+
+    private fun classifyProbe(
+        code: Int,
+        contentRange: String?,
+        contentLength: Long?,
+        expectedSize: Long?,
+    ): ClassifiedProbe {
+        if (code == 206) {
+            val total = contentRange?.substringAfterLast('/')?.trim()?.toLongOrNull() ?: 0L
+            return ClassifiedProbe(total > 0, total, total > 0)
+        }
+        if (code in 200..299) {
+            val total = contentLength?.takeIf { it > 0 } ?: (expectedSize ?: 0L)
+            return ClassifiedProbe(true, total, false)
+        }
+        return ClassifiedProbe(false, 0L, false)
+    }
+
+    /**
+     * 只读响应头的探测：`Range: bytes=0-0`，OkHttp 读到响应头即返回，
+     * 正文不读、随手 close —— 哪怕服务器忽略 Range 回 200 全量，也不会把大文件读进内存。
+     * 自动跟随 302，`finalUrl` 是签名后的真实地址。
+     */
+    private fun probeHeader(
+        url: String,
+        headers: Map<String, String>,
+        authToken: String?,
+        calls: MutableList<Call>? = null,
+        followRedirects: Boolean = true,
+    ): HeaderResult? {
+        val builder = Request.Builder()
+            .url(url)
+            .header("Range", "bytes=0-0")
+            .header("User-Agent", GitHubClient.USER_AGENT)
+        headers.forEach { (key, value) -> builder.header(key, value) }
+        // Token 只发给 GitHub 自己的域名，绝不外泄给镜像
+        if (!authToken.isNullOrBlank() && isGitHubHost(url)) {
+            builder.header("Authorization", "Bearer $authToken")
+        }
+        val call = (if (followRedirects) probeClient else resolveClient).newCall(builder.build())
+        calls?.add(call)
+        inflight.register(call)
+        try {
+            call.execute().use { response ->
+                val location = response.header("Location")
+                val finalUrl = if (response.code in 300..399 && !location.isNullOrBlank()) {
+                    response.request.url.resolve(location)?.toString() ?: location
+                } else {
+                    response.request.url.toString()
+                }
+                return HeaderResult(
+                    code = response.code,
+                    contentRange = response.header("Content-Range"),
+                    contentLength = response.header("Content-Length")?.toLongOrNull(),
+                    etag = response.header("ETag"),
+                    lastModified = response.header("Last-Modified"),
+                    finalUrl = finalUrl,
+                )
+            }
+        } catch (e: Throwable) {
+            if (isCancellation(e)) throw e
+            return null
+        } finally {
+            calls?.remove(call)
+            inflight.release(call)
+        }
+    }
+
+    private fun probeCandidate(
+        route: DownloadRoute,
+        url: String,
+        request: DownloadRequest,
+        calls: MutableList<Call>,
+    ): ProbeOutcome {
+        val started = System.nanoTime()
+        val headers = if (route.isDirect) request.startHeaders else emptyMap()
+        val token = if (route.isDirect) request.authToken else null
+        val head = try {
+            probeHeader(url, headers, token, calls)
+        } catch (e: Throwable) {
+            // 只有「整条下载被取消」才向上抛；竞速结束掐掉慢探测属于正常收尾
+            if (cancelled || DownloadEngineFlag.cancelled) throw DownloadException.Cancelled
+            null
+        }
+        val latencyMs = maxOf((System.nanoTime() - started) / 1_000_000L, 0L)
+        if (head == null) {
+            return ProbeOutcome(route, url, null, 0L, false, latencyMs, null, null, null, false)
+        }
+        val classified = classifyProbe(head.code, head.contentRange, head.contentLength, request.expectedSize)
+        return ProbeOutcome(
+            route = route,
+            url = url,
+            finalUrl = head.finalUrl,
+            total = classified.total,
+            chunked = classified.chunked,
+            latencyMs = latencyMs,
+            httpStatus = head.code,
+            etag = head.etag,
+            lastModified = head.lastModified,
+            ok = classified.ok,
+        )
+    }
+
+    /**
+     * 并发探测所有候选通道：拿到第一个可用结果后最多再等 250ms 收集其余结果，然后立即开下。
+     */
+    private suspend fun raceProbeCandidates(
+        candidates: List<Pair<ScoredRoute, String>>,
+        request: DownloadRequest,
+    ): List<ProbeOutcome> = coroutineScope {
+        val channel = Channel<ProbeOutcome>(candidates.size)
+        val calls = Collections.synchronizedList(mutableListOf<Call>())
+        val jobs = candidates.map { (scored, url) ->
+            launch(Dispatchers.IO) {
+                val outcome = try {
+                    probeCandidate(scored.route, url, request, calls)
+                } catch (e: Throwable) {
+                    if (cancelled || DownloadEngineFlag.cancelled) throw e
+                    ProbeOutcome(scored.route, url, null, 0L, false, 0L, null, null, null, false)
+                }
+                runCatching { channel.send(outcome) }
+            }
+        }
+        val outcomes = mutableListOf<ProbeOutcome>()
+        var firstOkAt = 0L
+        try {
+            while (outcomes.size < candidates.size) {
+                val now = System.currentTimeMillis()
+                val waitMs = if (firstOkAt == 0L) 6_000L else (250L - (now - firstOkAt)).coerceAtLeast(0L)
+                if (firstOkAt != 0L && waitMs <= 0L) break
+                val outcome = withTimeoutOrNull(waitMs) { channel.receive() } ?: break
+                outcomes.add(outcome)
+                if (outcome.ok && firstOkAt == 0L) firstOkAt = System.currentTimeMillis()
+            }
+        } finally {
+            channel.close()
+            val snapshot = synchronized(calls) { calls.toList() }
+            snapshot.forEach { runCatching { it.cancel() } }
+            jobs.forEach { it.cancel() }
+        }
+        outcomes
+    }
+
+    /**
+     * 解析下载地址 + 并发探测所有通道。
+     *
+     * - 公开发行版（`useStableStart`）：直接对 `stableUrl` 并发探测（直连自己跟随 302 拿签名地址），
+     *   不需要先连 api.github.com；
+     * - 构建产物 / 日志 / 私有附件：先发一个 `Range: bytes=0-0` 的只读头请求拿到签名地址和体积，
+     *   再把镜像前缀套到签名地址上并发探测。
+     */
+    private suspend fun resolveDownload(request: DownloadRequest): ResolvedDownload = coroutineScope {
+        val routes = request.routes.ifEmpty { listOf(ScoredRoute(DownloadRoute.DIRECT, 1.0)) }
+        var directBase: String
+        var stableBase: String? = request.stableUrl
+        var knownTotal = 0L
+        var knownChunked: Boolean? = null
+        var etag: String? = null
+        var lastModified: String? = null
+
+        if (request.useStableStart && !request.stableUrl.isNullOrBlank()) {
+            directBase = request.stableUrl
+        } else {
+            var lastErr: Throwable = DownloadException.BadResponse
+            var head: HeaderResult? = null
+            for (attempt in 0 until 2) {
+                if (cancelled || DownloadEngineFlag.cancelled) throw DownloadException.Cancelled
+                try {
+                    val h = probeHeader(
+                        request.startUrl,
+                        request.startHeaders,
+                        request.authToken,
+                        followRedirects = false,
+                    )
+                    if (h != null) {
+                        head = h
+                        break
+                    }
+                } catch (e: Throwable) {
+                    lastErr = e
+                }
+                if (attempt == 0) delay(250)
+            }
+            val h = head ?: throw lastErr
+            val isRedirect = h.code in 300..399
+            if (isRedirect) {
+                directBase = h.finalUrl.ifBlank { request.startUrl }
+            } else {
+                if (h.code !in 200..299) {
+                    throw when (h.code) {
+                        410 -> GitHubException.ArtifactExpired
+                        401, 403, 404 -> GitHubException.Http(h.code, "")
+                        else -> DownloadException.BadResponse
+                    }
+                }
+                val classified = classifyProbe(h.code, h.contentRange, h.contentLength, request.expectedSize)
+                knownTotal = classified.total
+                knownChunked = classified.chunked
+                directBase = h.finalUrl.ifBlank { request.startUrl }
+
+                if (!classified.chunked) {
+                    etag = h.etag
+                    lastModified = h.lastModified
+                    return@coroutineScope ResolvedDownload(
+                        channels = emptyList(),
+                        primaryUrl = directBase,
+                        total = knownTotal,
+                        chunked = false,
+                        etag = etag,
+                        lastModified = lastModified,
+                    )
+                }
+                if (routes.size == 1 && knownTotal >= MIN_CHUNKED_TOTAL) {
+                    etag = h.etag
+                    lastModified = h.lastModified
+                    val ch = ResolvedChannel(routes[0].route, directBase, directBase, 1.0)
+                    return@coroutineScope ResolvedDownload(
+                        channels = listOf(ch),
+                        primaryUrl = directBase,
+                        total = knownTotal,
+                        chunked = true,
+                        etag = etag,
+                        lastModified = lastModified,
+                    )
+                }
+            }
+            etag = h.etag
+            lastModified = h.lastModified
+            stableBase = request.stableUrl
+        }
+
+        val candidateUrls = LinkedHashMap<String, String>()
+        val candidates = routes.map { scored ->
+            val url = if (scored.route.isDirect) {
+                directBase
+            } else {
+                scored.route.apply(stableBase ?: directBase)
+            }
+            candidateUrls[scored.route.name] = url
+            scored to url
+        }
+
+        val outcomes = raceProbeCandidates(candidates, request)
+        val directOutcome = outcomes.firstOrNull { it.route.isDirect && it.ok }
+        val fallbackUrl = directOutcome?.finalUrl?.takeIf { it.isNotBlank() } ?: directBase
+
+        val okOutcomes = outcomes.filter { it.ok }
+        val chunkedOutcomes = okOutcomes.filter { it.chunked }
+        val pool = if (chunkedOutcomes.isNotEmpty()) chunkedOutcomes else okOutcomes
+        val best = pool.minByOrNull { it.latencyMs }
+        if (best == null) {
+            val directStatus = outcomes.firstOrNull { it.route.isDirect }?.httpStatus
+            throw when (directStatus) {
+                410 -> GitHubException.ArtifactExpired
+                401, 403, 404 -> GitHubException.Http(directStatus, "")
+                else -> DownloadException.BadResponse
+            }
+        }
+        val useChunked = chunkedOutcomes.isNotEmpty()
+
+        val channels = mutableListOf<ResolvedChannel>()
+        val chosen = mutableSetOf<String>()
+        for (scored in routes) {
+            val outcome = outcomes.firstOrNull { it.route.name == scored.route.name } ?: continue
+            if (!outcome.ok) continue
+            if (useChunked && !outcome.chunked) continue
+            val primary = if (scored.route.isDirect) {
+                outcome.finalUrl?.takeIf { it.isNotBlank() } ?: outcome.url
+            } else {
+                outcome.url
+            }
+            val score = maxOf(1.0, 1.0 / maxOf(outcome.latencyMs / 1000.0, 0.05))
+            channels.add(ResolvedChannel(scored.route, primary, fallbackUrl, score))
+            chosen.add(scored.route.name)
+        }
+        for (scored in routes) {
+            if (scored.route.isDirect || scored.route.name in chosen) continue
+            val url = candidateUrls[scored.route.name] ?: continue
+            channels.add(ResolvedChannel(scored.route, url, fallbackUrl, 0.2))
+        }
+        if (channels.none { it.route.isDirect }) {
+            channels.add(ResolvedChannel(DownloadRoute.DIRECT, fallbackUrl, fallbackUrl, 0.5))
+        }
+
+        val total = if (knownTotal > 0) knownTotal else best.total
+        ResolvedDownload(
+            channels = channels,
+            primaryUrl = best.url,
+            total = total,
+            chunked = knownChunked ?: best.chunked,
+            etag = etag ?: best.etag,
+            lastModified = lastModified ?: best.lastModified,
+        )
+    }
+
+    // MARK: - 起步请求（旧实现保留，未再调用）
 
     /**
      * 发一个 `Range: bytes=0-<BOOTSTRAP_BYTES-1>` 的请求：
@@ -637,14 +1008,12 @@ class DownloadEngine {
      * 那正是老实现里「一条慢连接独自收尾，其余连接全部空转」造成的。
      */
     private suspend fun segmentDownload(
-        urls: List<String>,
+        resolvedChannels: List<ResolvedChannel>,
         total: Long,
         outFile: File,
         tempDir: File,
         lanes: Int,
-        plan: List<ScoredRoute>,
         resume: ResumeContext?,
-        prefill: ByteArray?,
         progress: (DownloadProgress) -> Unit,
     ): File {
         // 车道状态看板：worker 实时登记，进度回调每拍取走一份快照。
@@ -653,17 +1022,8 @@ class DownloadEngine {
         // 通道列表在下面才建好，这里先用空引用占位，建好后立刻回填。
         var channelsRef: List<RouteChannel> = emptyList()
 
-        // 续传的旧区间 + 起步请求拿到的首块，都直接算作「已完成」
+        // 续传的旧区间直接算作「已完成」
         val seededCovered = (resume?.covered ?: emptyList()).toMutableList()
-        var prefillData: ByteArray? = null
-        if (prefill != null && prefill.isNotEmpty()) {
-            val end = prefill.size.toLong() - 1
-            val already = seededCovered.any { it.first <= 0 && it.last >= end }
-            if (!already && end < total) {
-                seededCovered.add(0L..end)
-                prefillData = prefill
-            }
-        }
         val seededBytes = seededCovered.sumOf { it.last - it.first + 1 }
 
         val accumulator = ProgressAccumulator(
@@ -745,17 +1105,16 @@ class DownloadEngine {
             .asCoroutineDispatcher()
 
         try {
-            val directIndex = plan.indexOfFirst { it.route.isDirect }.coerceAtLeast(0)
-            val direct = urls[minOf(directIndex, urls.size - 1)]
-            val channels = plan.mapIndexed { index, scored ->
-                val primary = urls[minOf(index, urls.size - 1)]
+            val channels = resolvedChannels.mapIndexed { index, rc ->
+                val primary = rc.primary
+                val direct = rc.fallback
                 // 镜像挂掉/被限流时自动退回直连
                 val endpoints = if (primary == direct) listOf(primary) else listOf(primary, direct)
                 RouteChannel(
                     client = sessionClients[index % sessionClients.size],
                     endpoints = endpoints,
-                    speedHint = maxOf(scored.speed, 1.0),
-                    name = scored.route.name,
+                    speedHint = maxOf(rc.speed, 1.0),
+                    name = rc.route.name,
                 )
             }
             channelsRef = channels
@@ -764,10 +1123,6 @@ class DownloadEngine {
             val writeFile = resume?.partFile ?: outFile
             val output = RandomAccessFile(writeFile, "rw")
             output.setLength(total)
-            if (prefillData != null) {
-                output.seek(0)
-                output.write(prefillData)
-            }
 
             // 续传时池子里只放「还缺的区间」，已下好的直接算完成
             val pool = SlicePool(total, lanes * 4, gapsOf(total, seededCovered), seededBytes)
